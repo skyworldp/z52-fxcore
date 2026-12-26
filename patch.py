@@ -81,6 +81,8 @@ from z52patch.wl_patch import (  # noqa: E402
 RUNTIME_DIR = ROOT / "runtime"
 DEFAULT_LOADER_DIR = ROOT / "build" / "loader"
 DEFAULT_LOADER_DEBUG_DIR = ROOT / "build" / "loader_debug"
+DEFAULT_LOADER_EG_ONLY_DIR = ROOT / "build" / "loader_eg_only"
+DEFAULT_LOADER_DEBUG_EG_ONLY_DIR = ROOT / "build" / "loader_debug_eg_only"
 DEFAULT_SD_DIR = ROOT / "build" / "sd_card"
 DEFAULT_SD_DEBUG_DIR = ROOT / "build" / "sd_card_debug"
 
@@ -113,17 +115,51 @@ def cmd_list() -> None:
         print(f"  - {pname:<12} {', '.join(feats)}{extra}")
 
 
+def _validate_cli_args(args: argparse.Namespace) -> None:
+    """Reject incompatible build modes before accessing firmware or keys."""
+    build_patch = getattr(args, "build_patch", False)
+
+    if args.eg_only:
+        if args.emit_fxpatch:
+            raise SystemExit(
+                "ERROR: --eg-only cannot be used with --emit-fxpatch "
+                "(verify_package_pair must succeed before emitting .fxpatch)"
+            )
+        if args.dry_run:
+            raise SystemExit("ERROR: --eg-only cannot be used with --dry-run")
+        if build_patch:
+            raise SystemExit("ERROR: --eg-only cannot be used with --build-patch")
+        if args.allow_flash:
+            raise SystemExit("ERROR: --eg-only cannot be used with --allow-flash")
+
+    if args.emit_fxpatch and build_patch:
+        raise SystemExit(
+            "ERROR: --emit-fxpatch is not applicable to --build-patch (WL.PATCH only)"
+        )
+
+    if args.emit_fxpatch and args.dry_run:
+        raise SystemExit(
+            "ERROR: --emit-fxpatch cannot be used with --dry-run "
+            "(verify_package_pair must succeed before emitting .fxpatch)"
+        )
+
+
 def cmd_build_loader(args: argparse.Namespace, target: TargetProfile) -> None:
+    _validate_cli_args(args)
     target.assert_flashable("build a flashable resident Loader")
     profile = args.profile
     if profile not in VALID_PROFILES:
         raise SystemExit(f"ERROR: Unsupported --profile {profile!r} (expected {VALID_PROFILES})")
-    if args.emit_fxpatch and (args.dry_run or args.eg_only):
-        raise SystemExit(
-            "ERROR: --emit-fxpatch cannot be used with --dry-run or --eg-only "
-            "(verify_package_pair must succeed before emitting .fxpatch)"
+    if args.out_dir is not None:
+        out_dir = args.out_dir
+    elif args.eg_only:
+        out_dir = (
+            DEFAULT_LOADER_EG_ONLY_DIR
+            if profile == "release"
+            else DEFAULT_LOADER_DEBUG_EG_ONLY_DIR
         )
-    out_dir = args.out_dir or (DEFAULT_LOADER_DIR if profile == "release" else DEFAULT_LOADER_DEBUG_DIR)
+    else:
+        out_dir = DEFAULT_LOADER_DIR if profile == "release" else DEFAULT_LOADER_DEBUG_DIR
     gen_dir = out_dir / "gen"
     gen_dir.mkdir(parents=True, exist_ok=True)
     eg_prefix = target.eg_prefix or "eg2270"
@@ -173,7 +209,7 @@ def cmd_build_loader(args: argparse.Namespace, target: TargetProfile) -> None:
         dispatch_c,
     ]
 
-    builder = PatchBuilder(target=target)
+    builder = PatchBuilder(target=target, eg_only=args.eg_only)
     builder.cave = CaveAllocator(start_va=cave_start, limit_va=wl_load_va)
     verify_loader_slots_against_image(builder.img, active_slots)
 
@@ -285,7 +321,8 @@ def cmd_build_loader(args: argparse.Namespace, target: TargetProfile) -> None:
         name="loader",
         new_eg_name=eg_name,
         do_not_flash_suffix=not args.allow_flash,
-        dry_run=args.dry_run or args.eg_only,
+        dry_run=args.dry_run,
+        eg_only=args.eg_only,
         extra_manifest={
             "mode": "loader",
             "profile": profile,
@@ -343,12 +380,27 @@ def cmd_build_loader(args: argparse.Namespace, target: TargetProfile) -> None:
             loader_id=loader_id,
         )
 
-    if result["verification"] is not None:
+    if result["package_verified"]:
         print(json.dumps(result["verification"], indent=2))
         print(f"\n[+] Built & verified loader: {result['eg_output']}")
+        package_display = result["package_output"]
+    elif args.eg_only:
+        print(
+            f"\n[+] Built loader (--eg-only, .bin repack and "
+            f"verify_package_pair skipped): {result['eg_output']}"
+        )
+        package_display = "(skipped --eg-only)"
+    elif args.dry_run:
+        print(
+            f"\n[+] Built loader (--dry-run, .bin repack and "
+            f"verify_package_pair skipped): {result['eg_output']}"
+        )
+        package_display = "(skipped --dry-run)"
     else:
-        print(f"\n[+] Built loader (dry-run; .bin repack & verify_package_pair skipped): {result['eg_output']}")
-    print(f"    Package:                 {result['package_output'] or '(skipped --dry-run)'}")
+        print(json.dumps(result["verification"], indent=2))
+        print(f"\n[!] Loader package verification did not report VERIFIED: {result['eg_output']}")
+        package_display = result["package_output"]
+    print(f"    Package:                 {package_display}")
     if fxpatch_info is not None:
         print(
             f"    Ciphertext patch:        {fxpatch_info['output_path']} "
@@ -722,13 +774,7 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    if args.emit_fxpatch and args.build_patch:
-        raise SystemExit("ERROR: --emit-fxpatch is not applicable to --build-patch (WL.PATCH only)")
-    if args.emit_fxpatch and (args.dry_run or args.eg_only):
-        raise SystemExit(
-            "ERROR: --emit-fxpatch cannot be used with --dry-run or --eg-only "
-            "(verify_package_pair must succeed before emitting .fxpatch)"
-        )
+    _validate_cli_args(args)
 
     if args.list:
         cmd_list()
@@ -750,7 +796,7 @@ def main() -> None:
         return
 
     requested = _collect_requested_features(args, "default")
-    builder = PatchBuilder(target=target)
+    builder = PatchBuilder(target=target, eg_only=args.eg_only)
     try:
         plan = plan_build(
             requested,
@@ -765,7 +811,12 @@ def main() -> None:
     features = list(plan.active_feature_instances)
     base_name = args.name or args.preset or "_".join(f.name for f in features)
     build_name = f"{base_name}_debug" if (args.profile == "debug" and not args.name and not args.out_dir) else base_name
-    out_dir = args.out_dir or (ROOT / "build" / build_name)
+    if args.out_dir is not None:
+        out_dir = args.out_dir
+    elif args.eg_only:
+        out_dir = ROOT / "build" / f"{build_name}_eg_only"
+    else:
+        out_dir = ROOT / "build" / build_name
     eg_prefix = target.eg_prefix or "eg2270"
     eg_version = target.eg_version or "0120"
     eg_name = f"{eg_prefix}_{eg_version}{args.eg_tag}0.bi"

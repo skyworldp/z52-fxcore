@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .crypto import crc16_xmodem_fast
 from .hooks import HookSpec, generate_hooks_source
 from .image import Image, ROOT, branch, movk, movz, require, sha
 from .linker import compile_and_link
@@ -499,6 +500,45 @@ class Feature:
         return None
 
 
+def _load_and_validate_unpacked_eg(
+    path: Path,
+    target: TargetProfile,
+) -> tuple[bytes, str, str]:
+    """Load a stock MAIN payload, validating its optional Nikon EG CRC16 and SHA-256."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Unpacked EG file not found: {path}")
+
+    raw = path.read_bytes()
+    raw_sha = sha(raw)
+
+    if len(raw) == target.main_bytes:
+        payload = raw
+    elif len(raw) == target.main_bytes + 2:
+        payload = raw[:-2]
+        stored_crc = struct.unpack_from(">H", raw, target.main_bytes)[0]
+        computed_crc = crc16_xmodem_fast(payload)
+        if stored_crc != computed_crc:
+            raise ValueError(
+                f"Unpacked EG CRC16 mismatch for {path}: "
+                f"stored 0x{stored_crc:04X}, computed 0x{computed_crc:04X}"
+            )
+    else:
+        raise ValueError(
+            f"Invalid unpacked EG size for {path}: "
+            f"expected {target.main_bytes} or {target.main_bytes + 2} bytes, "
+            f"got {len(raw)}"
+        )
+
+    payload_sha = sha(payload)
+    if payload_sha != target.main_sha256:
+        raise ValueError(
+            f"Unpacked EG MAIN SHA-256 mismatch for {path}: "
+            f"expected {target.main_sha256}, got {payload_sha}"
+        )
+
+    return payload, raw_sha, payload_sha
+
+
 class PatchBuilder:
     """High-level builder combining checked Image edits, C compilation, features, and verification."""
 
@@ -509,31 +549,101 @@ class PatchBuilder:
         salt_path: Path | None = None,
         *,
         target: TargetProfile | None = None,
+        eg_only: bool = False,
+        unpacked_eg_path: Path | None = None,
     ) -> None:
         target = target or load_target()
         self.target = target
+        self.eg_only = eg_only
+
+        explicit_encrypted_inputs = any(
+            path is not None for path in (stock_path, aes_path, salt_path)
+        )
+
+        if unpacked_eg_path is not None:
+            if not eg_only:
+                raise ValueError("unpacked_eg_path requires eg_only=True")
+            if explicit_encrypted_inputs:
+                raise ValueError(
+                    "unpacked_eg_path cannot be combined with "
+                    "stock_path, aes_path, or salt_path"
+                )
+
         stock_name = target.stock_filename or "Z5_2_0120.bin"
         self.stock_path = stock_path or (ROOT / "local" / "origin_bin" / stock_name)
         self.aes_path = aes_path or (ROOT / "local" / "keys_backup" / "z52_aes_48b.bin")
         self.salt_path = salt_path or (ROOT / "local" / "keys_backup" / "z52_sha1_salt_8b.bin")
 
-        self.stock_raw = self.stock_path.read_bytes() if self.stock_path.is_file() else b""
-        if self.aes_path.is_file() and self.salt_path.is_file() and self.stock_raw:
-            self.aes_48b = self.aes_path.read_bytes()
-            self.salt_8b = self.salt_path.read_bytes()
-            self.pkg: Z52Package | None = Z52Package(self.stock_raw, self.aes_48b, self.salt_8b)
-            eg_payload = self.pkg.eg_payload
-        else:
-            unpacked_eg = ROOT / "local" / "unpacked_z52" / target.stock_eg_filename
-            if not unpacked_eg.is_file():
-                raise FileNotFoundError(
-                    f"Missing keys ({self.aes_path}) and unpacked MAIN ({unpacked_eg})"
+        self.pkg: Z52Package | None = None
+        self.eg_input_source: str
+        self.eg_input_path: Path
+        self.eg_input_sha256: str
+        self.eg_payload_sha256: str
+
+        selected_unpacked: Path | None = None
+
+        if eg_only:
+            if unpacked_eg_path is not None:
+                # Explicit unpacked inputs must validate without any fallback.
+                selected_unpacked = unpacked_eg_path
+            elif not explicit_encrypted_inputs:
+                # Prefer unpacked MAIN without probing stock or key files.
+                default_unpacked = (
+                    ROOT / "local" / "unpacked_z52" / target.stock_eg_filename
+                    if target.stock_eg_filename
+                    else None
                 )
+
+                if default_unpacked is not None and default_unpacked.is_file():
+                    selected_unpacked = default_unpacked
+                elif not (
+                    self.stock_path.is_file()
+                    and self.aes_path.is_file()
+                    and self.salt_path.is_file()
+                ):
+                    unpacked_description = (
+                        str(default_unpacked)
+                        if default_unpacked is not None
+                        else f"{ROOT / 'local' / 'unpacked_z52'} "
+                        "(target has no stock_eg_filename)"
+                    )
+                    raise FileNotFoundError(
+                        "EG-only build requires an unpacked stock MAIN "
+                        "or a complete encrypted stock package and keys. "
+                        f"Unpacked MAIN: {unpacked_description}; "
+                        f"stock: {self.stock_path}; "
+                        f"AES: {self.aes_path}; "
+                        f"salt: {self.salt_path}"
+                    )
+
+        if selected_unpacked is not None:
+            eg_payload, raw_sha, payload_sha = _load_and_validate_unpacked_eg(
+                selected_unpacked,
+                target,
+            )
+            self.stock_raw = b""
             self.aes_48b = b""
             self.salt_8b = b""
-            self.pkg = None
-            raw_eg = unpacked_eg.read_bytes()
-            eg_payload = raw_eg[:-2] if len(raw_eg) == target.main_bytes + 2 else raw_eg
+            self.eg_input_source = "unpacked_eg"
+            self.eg_input_path = selected_unpacked
+            self.eg_input_sha256 = raw_sha
+            self.eg_payload_sha256 = payload_sha
+        else:
+            # Preserve origin/main's unconditional read order and exceptions.
+            # Explicit encrypted inputs always take this path.
+            self.stock_raw = self.stock_path.read_bytes()
+            self.aes_48b = self.aes_path.read_bytes()
+            self.salt_8b = self.salt_path.read_bytes()
+            pkg = Z52Package(self.stock_raw, self.aes_48b, self.salt_8b)
+            eg_payload = pkg.eg_payload
+
+            if not eg_only:
+                self.pkg = pkg
+
+            self.eg_input_source = "encrypted_package"
+            self.eg_input_path = self.stock_path
+            self.eg_input_sha256 = sha(self.stock_raw)
+            self.eg_payload_sha256 = sha(eg_payload)
 
         self.img = Image(eg_payload, target=target)
         self.cave = CaveAllocator.from_target(target)
@@ -650,12 +760,15 @@ class PatchBuilder:
         new_eg_name: str | None = None,
         do_not_flash_suffix: bool = True,
         dry_run: bool = False,
-        eg_only: bool = False,
         profile: str = "release",
         plan: BuildPlan | None = None,
+        eg_only: bool = False,
     ) -> dict:
-        """Compile, link, hook, repack, and verify a resolved list of Feature instances via BuildPlan."""
+        """Compile, link, hook, and optionally repack and verify a resolved feature list."""
         from .plan import plan_build
+
+        if dry_run and eg_only:
+            raise ValueError("dry_run and eg_only are mutually exclusive")
 
         if not dry_run:
             self.target.assert_flashable("build a flashable static firmware package")
@@ -813,6 +926,7 @@ class PatchBuilder:
                 "name": name,
                 "profile": active_plan.profile,
                 "dry_run": True,
+                "eg_only": False,
                 "features": list(ctx.enabled_features),
                 "cave_used_bytes": self.cave.used_bytes,
                 "ram_used_bytes": self.target.budgets.core_ram_size + self.ram.used_bytes,
@@ -831,7 +945,8 @@ class PatchBuilder:
             name=name,
             new_eg_name=new_eg_name,
             do_not_flash_suffix=do_not_flash_suffix,
-            dry_run=eg_only,
+            dry_run=False,
+            eg_only=eg_only,
             extra_manifest={
                 "profile": active_plan.profile,
                 "features": list(ctx.enabled_features),
@@ -855,8 +970,18 @@ class PatchBuilder:
         do_not_flash_suffix: bool = True,
         extra_manifest: dict | None = None,
         dry_run: bool = False,
+        eg_only: bool = False,
     ) -> dict:
-        """Finalize MAIN image, optionally repack/verify encrypted firmware, and write manifest."""
+        """Finalize MAIN, optionally repack and verify firmware, and write the manifest."""
+        if dry_run and eg_only:
+            raise ValueError("dry_run and eg_only are mutually exclusive")
+
+        if self.eg_only and not eg_only and not dry_run:
+            raise RuntimeError(
+                "Cannot repack encrypted .bin from an --eg-only builder. "
+                "Use eg_only=True or construct a normal PatchBuilder with stock and keys."
+            )
+
         self.target.assert_flashable("emit a verified flashable firmware package")
         out_dir.mkdir(parents=True, exist_ok=True)
         patched_main = self.img.finalize()
@@ -869,12 +994,14 @@ class PatchBuilder:
         pkg_out: Path | None = None
         pkg_sha: str | None = None
         verify_report: dict | None = None
-        if not dry_run:
+
+        if not dry_run and not eg_only:
             if self.pkg is None:
                 raise RuntimeError(
                     "Encrypted .bin repack requires local/keys_backup/ "
                     "(use --eg-only or --dry-run for QEMU eg2270 output)"
                 )
+
             patched_raw = self.pkg.replace_main(patched_main, new_eg_name=new_eg_name)
             pkg_suffix = ".DO_NOT_FLASH" if do_not_flash_suffix else ""
             pkg_out = out_dir / f"{stock_stem}_{name}.bin{pkg_suffix}"
@@ -891,22 +1018,36 @@ class PatchBuilder:
                 expected_eg_name=new_eg_name,
             )
 
+        manifest_path = out_dir / "manifest.json"
+        generated_files = [str(eg_out), str(manifest_path)]
+        if pkg_out is not None:
+            generated_files.append(str(pkg_out))
+
         manifest = {
             "name": name,
             "target": self.target.name,
             "target_id": self.target.id,
-            "dry_run": dry_run,
-            "eg_output": str(eg_out),
-            "eg_sha256": sha(patched_main),
-            "package_output": str(pkg_out) if pkg_out is not None else None,
-            "package_sha256": pkg_sha,
             "cave_used_bytes": self.cave.used_bytes,
             "state_ram_va": hex(self.target.budgets.state_ram_va),
             "state_ram_size": self.target.budgets.state_ram_size,
             **(extra_manifest or {}),
+            "eg_only": bool(eg_only),
+            "dry_run": bool(dry_run),
+            "input_source": self.eg_input_source,
+            "input_path": str(self.eg_input_path),
+            "input_sha256": self.eg_input_sha256,
+            "input_payload_sha256": self.eg_payload_sha256,
+            "eg_output": str(eg_out),
+            "eg_sha256": sha(patched_main),
+            "package_output": str(pkg_out) if pkg_out is not None else None,
+            "package_sha256": pkg_sha,
+            "package_verified": bool(
+                verify_report is not None and verify_report.get("status") == "VERIFIED"
+            ),
+            "generated_files": generated_files,
             "modules": self.modules,
             "edits": self.img.edits,
             "verification": verify_report,
         }
-        (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         return manifest

@@ -3,18 +3,25 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import hashlib
+import inspect
 import json
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from features import PRESETS, resolve_features
 from features.photo.photo_lut.feature import PhotoLutFeature
 from firmware.z52_c120.menu_catalog import MENU_TARGET_META
 from firmware.z52_c120.png_catalog import PNG_ICON_GROUPS
 from firmware.z52_c120.symbols import FW_FUNCS, FW_HOOKS
+from z52patch.crypto import crc16_xmodem_fast
 from z52patch import (
     Z52_C120_PROFILE,
     BuildContext,
@@ -341,25 +348,85 @@ class TestBuildPlanDeterminismAndParity(unittest.TestCase):
                 self.assertTrue((td_p / "a" / "gen" / gname).is_file(), f"Missing generated {gname}")
 
     def test_eg_only_keyless_build_emits_eg_and_refuses_bin_repack(self) -> None:
-        if self.stock_img is None:
+        if not STOCK_MAIN_BI.is_file():
             self.skipTest("stock eg2270_0120i0.bi required")
+        if shutil.which("clang") is None:
+            self.skipTest("clang required")
+
         feats = resolve_features(["gate", "log"])
+
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            pb = PatchBuilder(
-                stock_path=td_p / "missing_stock.bin",
-                aes_path=td_p / "missing_aes.bin",
-                salt_path=td_p / "missing_salt.bin",
-            )
-            self.assertIsNone(pb.pkg)
             out_dir = td_p / "eg_out"
-            rep = pb.build_features(feats, out_dir, "eg_test", eg_only=True)
-            self.assertTrue(rep["dry_run"])
-            self.assertIsNone(rep["package_output"])
-            self.assertTrue(Path(rep["eg_output"]).is_file())
-            self.assertTrue((out_dir / "manifest.json").is_file())
-            with self.assertRaisesRegex(RuntimeError, r"--eg-only"):
-                pb.build_and_verify(td_p / "fail_repack", "fail_repack", dry_run=False)
+
+            with (
+                mock.patch(
+                    "z52patch.builder.Z52Package",
+                    side_effect=AssertionError("EG-only build accessed encrypted package"),
+                ) as package_cls,
+                mock.patch(
+                    "z52patch.builder.verify_package_pair",
+                    side_effect=AssertionError("EG-only build attempted package verification"),
+                ) as verify_pair,
+            ):
+                pb = PatchBuilder(target=Z52_C120_PROFILE, eg_only=True)
+                self.assertIsNone(pb.pkg)
+                self.assertEqual(pb.eg_input_source, "unpacked_eg")
+                self.assertEqual(pb.eg_input_path, STOCK_MAIN_BI)
+                self.assertEqual(
+                    pb.eg_input_sha256,
+                    hashlib.sha256(STOCK_MAIN_BI.read_bytes()).hexdigest(),
+                )
+                self.assertEqual(pb.eg_payload_sha256, Z52_C120_PROFILE.main_sha256)
+
+                rep = pb.build_features(feats, out_dir, "eg_test", eg_only=True)
+
+                self.assertIs(rep["eg_only"], True)
+                self.assertIs(rep["dry_run"], False)
+                self.assertIsNone(rep["package_output"])
+                self.assertIsNone(rep["package_sha256"])
+                self.assertIs(rep["package_verified"], False)
+                self.assertIsNone(rep["verification"])
+                self.assertEqual(rep["input_source"], "unpacked_eg")
+
+                eg_out = Path(rep["eg_output"])
+                manifest_path = out_dir / "manifest.json"
+
+                self.assertTrue(eg_out.is_file())
+                self.assertTrue(manifest_path.is_file())
+                self.assertEqual(
+                    rep["generated_files"],
+                    [str(eg_out), str(manifest_path)],
+                )
+
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertIs(manifest["eg_only"], True)
+                self.assertIs(manifest["dry_run"], False)
+                self.assertIsNone(manifest["package_output"])
+                self.assertIs(manifest["package_verified"], False)
+                self.assertIsNone(manifest["verification"])
+                self.assertEqual(manifest["input_source"], "unpacked_eg")
+                self.assertEqual(manifest["input_sha256"], pb.eg_input_sha256)
+                self.assertEqual(
+                    manifest["input_payload_sha256"],
+                    Z52_C120_PROFILE.main_sha256,
+                )
+
+                for pattern in ("*.bin", "*.DO_NOT_FLASH", "*.fxpatch"):
+                    self.assertEqual(list(out_dir.rglob(pattern)), [])
+
+                fail_dir = td_p / "fail_repack"
+                with self.assertRaisesRegex(RuntimeError, r"--eg-only"):
+                    pb.build_and_verify(
+                        fail_dir,
+                        "fail_repack",
+                        eg_only=False,
+                        dry_run=False,
+                    )
+
+                self.assertFalse(fail_dir.exists())
+                package_cls.assert_not_called()
+                verify_pair.assert_not_called()
 
 
 class TestProfileAndDebugCapabilityGating(unittest.TestCase):
@@ -841,6 +908,889 @@ class TestBuildPlanCliDynamicDeterminism(unittest.TestCase):
             self.assertTrue(any(r["owner"] == "png_service" for r in bp["ram_layout"]))
             self.assertTrue(any(s["owner"] == "gate" and s["status"] == "linked" for s in bp["sources"]))
             self.assertTrue(any(s["owner"] == "gate" and s["status"] == "resident_provided" for s in bp["sources"]))
+
+
+class TestEgOnlyMode(unittest.TestCase):
+    """EG-only input selection, validation, manifest, CLI, and isolation regressions."""
+
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+    PATCH_SCRIPT = REPO_ROOT / "patch.py"
+
+    @staticmethod
+    def _sha(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
+    def _with_crc(payload: bytes) -> bytes:
+        return payload + struct.pack(">H", crc16_xmodem_fast(payload))
+
+    def setUp(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+
+        self.payload = bytes(range(64))
+
+        # Retain the known flashable target's configuration and allocators.
+        # Only the stock MAIN identity and synthetic input filenames change.
+        self.target = replace(
+            Z52_C120_PROFILE,
+            stock_filename="synthetic_stock.bin",
+            stock_eg_filename="synthetic_main.bi",
+            main_bytes=len(self.payload),
+            main_sha256=self._sha(self.payload),
+        )
+
+        self.stock_path = (
+            self.root / "local" / "origin_bin" / self.target.stock_filename
+        )
+        self.aes_path = (
+            self.root / "local" / "keys_backup" / "z52_aes_48b.bin"
+        )
+        self.salt_path = (
+            self.root / "local" / "keys_backup" / "z52_sha1_salt_8b.bin"
+        )
+        self.unpacked_path = (
+            self.root / "local" / "unpacked_z52" / self.target.stock_eg_filename
+        )
+
+        self.stock_raw = b"synthetic encrypted stock package"
+        self.aes_raw = bytes(range(48))
+        self.salt_raw = bytes(range(8))
+
+        root_patch = mock.patch("z52patch.builder.ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+
+    @staticmethod
+    def _write(path: Path, data: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def _write_encrypted_inputs(self) -> None:
+        self._write(self.stock_path, self.stock_raw)
+        self._write(self.aes_path, self.aes_raw)
+        self._write(self.salt_path, self.salt_raw)
+
+    def _write_unpacked(self, raw: bytes | None = None) -> None:
+        self._write(
+            self.unpacked_path,
+            self.payload if raw is None else raw,
+        )
+
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", str(self.PATCH_SCRIPT), *args],
+            cwd=self.REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    def _assert_no_package_artifacts(self, out_dir: Path) -> None:
+        for pattern in ("*.bin", "*.DO_NOT_FLASH", "*.fxpatch"):
+            self.assertEqual(
+                list(out_dir.rglob(pattern)),
+                [],
+                f"Unexpected package artifact matching {pattern}",
+            )
+
+    def test_cli_rejects_incompatible_modes_before_firmware_access(self) -> None:
+        cases = (
+            ("--eg-only", "--emit-fxpatch"),
+            ("--eg-only", "--dry-run"),
+            ("--eg-only", "--build-patch"),
+            ("--eg-only", "--allow-flash"),
+            ("--build-loader", "--eg-only", "--dry-run"),
+            ("--build-loader", "--eg-only", "--allow-flash"),
+            ("--build-loader", "--eg-only", "--emit-fxpatch"),
+            ("--emit-fxpatch", "--build-patch"),
+            ("--emit-fxpatch", "--dry-run"),
+        )
+
+        for argv in cases:
+            with self.subTest(argv=argv):
+                proc = self._run_cli(*argv)
+                output = proc.stdout + proc.stderr
+
+                self.assertNotEqual(proc.returncode, 0, output)
+                self.assertIn("ERROR:", output)
+                self.assertNotIn("Traceback", output)
+                self.assertNotIn("FileNotFoundError", output)
+
+                for flag in argv:
+                    if flag != "--build-loader":
+                        self.assertIn(flag, output)
+
+    def test_default_builder_missing_inputs_never_use_unpacked_eg(self) -> None:
+        self._write_unpacked()
+        self._write_encrypted_inputs()
+
+        cases = (
+            (self.stock_path, self.stock_raw),
+            (self.aes_path, self.aes_raw),
+            (self.salt_path, self.salt_raw),
+        )
+
+        with mock.patch("z52patch.builder.Z52Package") as package_cls:
+            for missing_path, original_data in cases:
+                with self.subTest(missing_path=missing_path):
+                    missing_path.unlink()
+                    try:
+                        with self.assertRaises(FileNotFoundError) as exc:
+                            PatchBuilder(target=self.target, eg_only=False)
+
+                        self.assertEqual(
+                            Path(exc.exception.filename),
+                            missing_path,
+                        )
+                    finally:
+                        self._write(missing_path, original_data)
+
+            package_cls.assert_not_called()
+
+    def test_default_builder_explicit_missing_stock_never_falls_back(self) -> None:
+        self._write_unpacked()
+        self._write_encrypted_inputs()
+        missing_stock = self.root / "missing_stock.bin"
+
+        with (
+            mock.patch("z52patch.builder.Z52Package") as package_cls,
+            self.assertRaises(FileNotFoundError) as exc,
+        ):
+            PatchBuilder(
+                stock_path=missing_stock,
+                target=self.target,
+            )
+
+        self.assertEqual(Path(exc.exception.filename), missing_stock)
+        package_cls.assert_not_called()
+
+    def test_default_builder_requires_eg_only_for_unpacked_path(self) -> None:
+        self._write_unpacked()
+
+        with self.assertRaisesRegex(ValueError, r"eg_only=True"):
+            PatchBuilder(
+                target=self.target,
+                eg_only=False,
+                unpacked_eg_path=self.unpacked_path,
+            )
+
+    def test_eg_only_rejects_mixed_explicit_input_sources(self) -> None:
+        self._write_unpacked()
+        self._write_encrypted_inputs()
+
+        cases = (
+            {"stock_path": self.stock_path},
+            {"aes_path": self.aes_path},
+            {"salt_path": self.salt_path},
+            {
+                "stock_path": self.stock_path,
+                "aes_path": self.aes_path,
+                "salt_path": self.salt_path,
+            },
+        )
+
+        for explicit_inputs in cases:
+            with self.subTest(explicit_inputs=explicit_inputs):
+                with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                    PatchBuilder(
+                        target=self.target,
+                        eg_only=True,
+                        unpacked_eg_path=self.unpacked_path,
+                        **explicit_inputs,
+                    )
+
+    def test_eg_only_missing_explicit_encrypted_inputs_never_fall_back(self) -> None:
+        self._write_unpacked()
+        self._write_encrypted_inputs()
+
+        cases = (
+            ("stock_path", self.root / "missing_stock.bin"),
+            ("aes_path", self.root / "missing_aes.bin"),
+            ("salt_path", self.root / "missing_salt.bin"),
+        )
+
+        with mock.patch("z52patch.builder.Z52Package") as package_cls:
+            for keyword, missing_path in cases:
+                with self.subTest(keyword=keyword):
+                    with self.assertRaises(FileNotFoundError) as exc:
+                        PatchBuilder(
+                            target=self.target,
+                            eg_only=True,
+                            **{keyword: missing_path},
+                        )
+
+                    self.assertEqual(
+                        Path(exc.exception.filename),
+                        missing_path,
+                    )
+
+            package_cls.assert_not_called()
+
+    def test_eg_only_missing_explicit_unpacked_path_never_falls_back(self) -> None:
+        self._write_unpacked()
+        self._write_encrypted_inputs()
+        missing_path = self.root / "missing_explicit.bi"
+
+        with mock.patch("z52patch.builder.Z52Package") as package_cls:
+            with self.assertRaises(FileNotFoundError) as exc:
+                PatchBuilder(
+                    target=self.target,
+                    eg_only=True,
+                    unpacked_eg_path=missing_path,
+                )
+
+            self.assertIn(str(missing_path), str(exc.exception))
+            package_cls.assert_not_called()
+
+    def test_eg_only_missing_all_inputs_reports_both_sources(self) -> None:
+        with self.assertRaises(FileNotFoundError) as exc:
+            PatchBuilder(target=self.target, eg_only=True)
+
+        message = str(exc.exception)
+        for path in (
+            self.unpacked_path,
+            self.stock_path,
+            self.aes_path,
+            self.salt_path,
+        ):
+            self.assertIn(str(path), message)
+
+    def test_unpacked_exact_main_size_is_accepted(self) -> None:
+        self._write_unpacked()
+
+        with mock.patch("z52patch.builder.Z52Package") as package_cls:
+            pb = PatchBuilder(
+                target=self.target,
+                eg_only=True,
+                unpacked_eg_path=self.unpacked_path,
+            )
+
+        package_cls.assert_not_called()
+        self.assertTrue(pb.eg_only)
+        self.assertIsNone(pb.pkg)
+        self.assertEqual(pb.stock_raw, b"")
+        self.assertEqual(pb.aes_48b, b"")
+        self.assertEqual(pb.salt_8b, b"")
+        self.assertEqual(pb.img.original, self.payload)
+        self.assertEqual(pb.eg_input_source, "unpacked_eg")
+        self.assertEqual(pb.eg_input_path, self.unpacked_path)
+        self.assertEqual(pb.eg_input_sha256, self._sha(self.payload))
+        self.assertEqual(pb.eg_payload_sha256, self._sha(self.payload))
+
+    def test_unpacked_valid_big_endian_crc16_is_accepted(self) -> None:
+        raw = self._with_crc(self.payload)
+        self._write_unpacked(raw)
+
+        pb = PatchBuilder(
+            target=self.target,
+            eg_only=True,
+            unpacked_eg_path=self.unpacked_path,
+        )
+
+        self.assertIsNone(pb.pkg)
+        self.assertEqual(pb.img.original, self.payload)
+        self.assertEqual(pb.eg_input_source, "unpacked_eg")
+        self.assertEqual(pb.eg_input_path, self.unpacked_path)
+        self.assertEqual(pb.eg_input_sha256, self._sha(raw))
+        self.assertEqual(pb.eg_payload_sha256, self._sha(self.payload))
+        self.assertNotEqual(pb.eg_input_sha256, pb.eg_payload_sha256)
+
+    def test_unpacked_corrupted_crc16_is_rejected(self) -> None:
+        raw = bytearray(self._with_crc(self.payload))
+        raw[-1] ^= 0x01
+        self._write_unpacked(bytes(raw))
+
+        with self.assertRaisesRegex(ValueError, "CRC16"):
+            PatchBuilder(
+                target=self.target,
+                eg_only=True,
+                unpacked_eg_path=self.unpacked_path,
+            )
+
+    def test_unpacked_wrong_sizes_are_rejected(self) -> None:
+        cases = (
+            self.payload[:-1],
+            self.payload + b"\x00",
+            self.payload + b"\x00\x00\x00\x00",
+        )
+
+        for raw in cases:
+            with self.subTest(size=len(raw)):
+                self._write_unpacked(raw)
+
+                with self.assertRaisesRegex(ValueError, "size"):
+                    PatchBuilder(
+                        target=self.target,
+                        eg_only=True,
+                        unpacked_eg_path=self.unpacked_path,
+                    )
+
+    def test_unpacked_wrong_main_sha256_is_rejected(self) -> None:
+        wrong_payload = bytes([self.payload[0] ^ 0x01]) + self.payload[1:]
+
+        for raw in (wrong_payload, self._with_crc(wrong_payload)):
+            with self.subTest(size=len(raw)):
+                self._write_unpacked(raw)
+
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    PatchBuilder(
+                        target=self.target,
+                        eg_only=True,
+                        unpacked_eg_path=self.unpacked_path,
+                    )
+
+    def test_invalid_default_unpacked_eg_never_falls_back_to_keys(self) -> None:
+        self._write_encrypted_inputs()
+        raw = bytearray(self._with_crc(self.payload))
+        raw[-1] ^= 0x01
+        self._write_unpacked(bytes(raw))
+
+        with mock.patch("z52patch.builder.Z52Package") as package_cls:
+            with self.assertRaisesRegex(ValueError, "CRC16"):
+                PatchBuilder(target=self.target, eg_only=True)
+
+            package_cls.assert_not_called()
+
+    def test_build_features_signature_preserves_keyword_only_compatibility(self) -> None:
+        sig = inspect.signature(PatchBuilder.build_features)
+        parameters = sig.parameters
+
+        self.assertEqual(
+            list(parameters),
+            [
+                "self",
+                "features",
+                "out_dir",
+                "name",
+                "new_eg_name",
+                "do_not_flash_suffix",
+                "dry_run",
+                "profile",
+                "plan",
+                "eg_only",
+            ],
+        )
+        self.assertEqual(
+            parameters["eg_only"].kind,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        self.assertIs(parameters["eg_only"].default, False)
+        self.assertEqual(list(parameters)[-2:], ["plan", "eg_only"])
+
+        for parameter in (
+            "new_eg_name",
+            "do_not_flash_suffix",
+            "dry_run",
+            "profile",
+            "plan",
+            "eg_only",
+        ):
+            self.assertEqual(
+                parameters[parameter].kind,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+
+        verify_sig = inspect.signature(PatchBuilder.build_and_verify)
+        self.assertEqual(
+            verify_sig.parameters["eg_only"].kind,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        self.assertIs(verify_sig.parameters["eg_only"].default, False)
+
+    def test_build_methods_reject_dry_run_with_eg_only(self) -> None:
+        self._write_unpacked()
+        pb = PatchBuilder(target=self.target, eg_only=True)
+        out_dir = self.root / "invalid_modes"
+
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            pb.build_features(
+                [],
+                out_dir,
+                "invalid",
+                dry_run=True,
+                eg_only=True,
+            )
+
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            pb.build_and_verify(
+                out_dir,
+                "invalid",
+                dry_run=True,
+                eg_only=True,
+            )
+
+        self.assertFalse(out_dir.exists())
+
+    def test_eg_only_prefers_unpacked_without_accessing_stock_or_keys(self) -> None:
+        raw = self._with_crc(self.payload)
+        self._write_unpacked(raw)
+        self._write_encrypted_inputs()
+
+        forbidden_paths = {
+            self.stock_path,
+            self.aes_path,
+            self.salt_path,
+        }
+
+        original_is_file = Path.is_file
+        original_read_bytes = Path.read_bytes
+
+        def guarded_is_file(path: Path) -> bool:
+            if path in forbidden_paths:
+                raise AssertionError(f"Unexpected encrypted input probe: {path}")
+            return original_is_file(path)
+
+        def guarded_read_bytes(path: Path) -> bytes:
+            if path in forbidden_paths:
+                raise AssertionError(f"Unexpected encrypted input read: {path}")
+            return original_read_bytes(path)
+
+        with (
+            mock.patch.object(Path, "is_file", guarded_is_file),
+            mock.patch.object(Path, "read_bytes", guarded_read_bytes),
+            mock.patch(
+                "z52patch.builder.Z52Package",
+                side_effect=AssertionError("Unexpected encrypted package construction"),
+            ) as package_cls,
+        ):
+            pb = PatchBuilder(target=self.target, eg_only=True)
+
+        package_cls.assert_not_called()
+        self.assertIsNone(pb.pkg)
+        self.assertEqual(pb.stock_raw, b"")
+        self.assertEqual(pb.aes_48b, b"")
+        self.assertEqual(pb.salt_8b, b"")
+        self.assertEqual(pb.img.original, self.payload)
+        self.assertEqual(pb.eg_input_source, "unpacked_eg")
+        self.assertEqual(pb.eg_input_sha256, self._sha(raw))
+        self.assertEqual(pb.eg_payload_sha256, self._sha(self.payload))
+
+    def test_eg_only_build_manifest_and_repack_guard(self) -> None:
+        raw = self._with_crc(self.payload)
+        self._write_unpacked(raw)
+
+        out_dir = self.root / "eg_output"
+        eg_prefix = self.target.eg_prefix or "eg2270"
+        eg_out = out_dir / f"{eg_prefix}_synthetic.bi"
+        manifest_path = out_dir / "manifest.json"
+
+        with (
+            mock.patch(
+                "z52patch.builder.Z52Package",
+                side_effect=AssertionError("Unexpected encrypted package construction"),
+            ) as package_cls,
+            mock.patch(
+                "z52patch.builder.verify_package_pair",
+                side_effect=AssertionError("Unexpected package verification"),
+            ) as verify_pair,
+        ):
+            pb = PatchBuilder(target=self.target, eg_only=True)
+
+            result = pb.build_and_verify(
+                out_dir,
+                "synthetic",
+                eg_only=True,
+                dry_run=False,
+            )
+
+            self.assertTrue(eg_out.is_file())
+            self.assertTrue(manifest_path.is_file())
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            for report in (result, manifest):
+                with self.subTest(report="memory" if report is result else "disk"):
+                    self.assertIs(report["eg_only"], True)
+                    self.assertIs(report["dry_run"], False)
+                    self.assertIsNone(report["package_output"])
+                    self.assertIsNone(report["package_sha256"])
+                    self.assertIs(report["package_verified"], False)
+                    self.assertIsNone(report["verification"])
+
+                    self.assertEqual(report["input_source"], "unpacked_eg")
+                    self.assertEqual(report["input_path"], str(self.unpacked_path))
+                    self.assertEqual(report["input_sha256"], self._sha(raw))
+                    self.assertEqual(
+                        report["input_payload_sha256"],
+                        self._sha(self.payload),
+                    )
+                    self.assertEqual(report["eg_output"], str(eg_out))
+                    self.assertEqual(
+                        report["eg_sha256"],
+                        self._sha(eg_out.read_bytes()),
+                    )
+                    self.assertEqual(
+                        report["generated_files"],
+                        [str(eg_out), str(manifest_path)],
+                    )
+
+            self.assertEqual(
+                {path.name for path in out_dir.iterdir()},
+                {eg_out.name, "manifest.json"},
+            )
+            self._assert_no_package_artifacts(out_dir)
+
+            fail_dir = self.root / "forbidden_repack"
+            with self.assertRaisesRegex(RuntimeError, r"--eg-only"):
+                pb.build_and_verify(
+                    fail_dir,
+                    "forbidden",
+                    eg_only=False,
+                    dry_run=False,
+                )
+
+            self.assertFalse(fail_dir.exists())
+            package_cls.assert_not_called()
+            verify_pair.assert_not_called()
+
+    def test_eg_only_preserves_preexisting_files_and_excludes_them_from_manifest(self) -> None:
+        self._write_unpacked()
+        out_dir = self.root / "existing_output"
+
+        existing = {
+            out_dir / "old.bin": b"existing package",
+            out_dir / "old.bin.DO_NOT_FLASH": b"existing protected package",
+            out_dir / "old.fxpatch": b"existing differential patch",
+        }
+
+        for path, data in existing.items():
+            self._write(path, data)
+
+        pb = PatchBuilder(target=self.target, eg_only=True)
+        report = pb.build_and_verify(
+            out_dir,
+            "isolated",
+            eg_only=True,
+        )
+
+        manifest_path = out_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        expected_files = [report["eg_output"], str(manifest_path)]
+
+        self.assertEqual(report["generated_files"], expected_files)
+        self.assertEqual(manifest["generated_files"], expected_files)
+
+        for path, data in existing.items():
+            self.assertEqual(path.read_bytes(), data)
+            self.assertNotIn(str(path), manifest["generated_files"])
+
+    def test_eg_only_encrypted_fallback_extracts_without_repacking(self) -> None:
+        self._write_encrypted_inputs()
+        self.assertFalse(self.unpacked_path.exists())
+
+        out_dir = self.root / "encrypted_fallback"
+
+        with (
+            mock.patch("z52patch.builder.Z52Package") as package_cls,
+            mock.patch("z52patch.builder.verify_package_pair") as verify_pair,
+        ):
+            package = package_cls.return_value
+            package.eg_payload = self.payload
+
+            pb = PatchBuilder(target=self.target, eg_only=True)
+
+            package_cls.assert_called_once_with(
+                self.stock_raw,
+                self.aes_raw,
+                self.salt_raw,
+            )
+            self.assertIsNone(pb.pkg)
+            self.assertEqual(pb.img.original, self.payload)
+            self.assertEqual(pb.eg_input_source, "encrypted_package")
+            self.assertEqual(pb.eg_input_path, self.stock_path)
+            self.assertEqual(pb.eg_input_sha256, self._sha(self.stock_raw))
+            self.assertEqual(pb.eg_payload_sha256, self._sha(self.payload))
+
+            report = pb.build_and_verify(
+                out_dir,
+                "fallback",
+                eg_only=True,
+                dry_run=False,
+            )
+
+            manifest = json.loads(
+                (out_dir / "manifest.json").read_text(encoding="utf-8")
+            )
+
+            for result in (report, manifest):
+                self.assertIs(result["eg_only"], True)
+                self.assertIs(result["dry_run"], False)
+                self.assertEqual(result["input_source"], "encrypted_package")
+                self.assertEqual(result["input_path"], str(self.stock_path))
+                self.assertEqual(result["input_sha256"], self._sha(self.stock_raw))
+                self.assertEqual(
+                    result["input_payload_sha256"],
+                    self._sha(self.payload),
+                )
+                self.assertIsNone(result["package_output"])
+                self.assertIsNone(result["package_sha256"])
+                self.assertIs(result["package_verified"], False)
+                self.assertIsNone(result["verification"])
+                self.assertEqual(
+                    result["generated_files"],
+                    [
+                        result["eg_output"],
+                        str(out_dir / "manifest.json"),
+                    ],
+                )
+
+            self.assertTrue(Path(report["eg_output"]).is_file())
+            self._assert_no_package_artifacts(out_dir)
+
+            with self.assertRaisesRegex(RuntimeError, r"--eg-only"):
+                pb.build_and_verify(
+                    self.root / "forbidden_encrypted_repack",
+                    "forbidden",
+                    eg_only=False,
+                    dry_run=False,
+                )
+
+            package.replace_main.assert_not_called()
+            verify_pair.assert_not_called()
+
+    def test_explicit_encrypted_inputs_override_available_unpacked_eg(self) -> None:
+        self._write_unpacked()
+        self._write_encrypted_inputs()
+
+        for keyword, path in (
+            ("stock_path", self.stock_path),
+            ("aes_path", self.aes_path),
+            ("salt_path", self.salt_path),
+        ):
+            with self.subTest(keyword=keyword):
+                with mock.patch("z52patch.builder.Z52Package") as package_cls:
+                    package_cls.return_value.eg_payload = self.payload
+
+                    pb = PatchBuilder(
+                        target=self.target,
+                        eg_only=True,
+                        **{keyword: path},
+                    )
+
+                    package_cls.assert_called_once_with(
+                        self.stock_raw,
+                        self.aes_raw,
+                        self.salt_raw,
+                    )
+                    self.assertIsNone(pb.pkg)
+                    self.assertEqual(pb.img.original, self.payload)
+                    self.assertEqual(pb.eg_input_source, "encrypted_package")
+                    self.assertEqual(pb.eg_input_path, self.stock_path)
+                    self.assertEqual(pb.eg_input_sha256, self._sha(self.stock_raw))
+
+    def test_normal_builder_preserves_encrypted_repack_and_verification(self) -> None:
+        self._write_unpacked()
+        self._write_encrypted_inputs()
+
+        out_dir = self.root / "normal_release"
+        patched_raw = b"synthetic repacked firmware"
+        verification = {"status": "VERIFIED"}
+
+        with (
+            mock.patch("z52patch.builder.Z52Package") as package_cls,
+            mock.patch(
+                "z52patch.builder.verify_package_pair",
+                return_value=verification,
+            ) as verify_pair,
+        ):
+            package = package_cls.return_value
+            package.eg_payload = self.payload
+            package.replace_main.return_value = patched_raw
+
+            pb = PatchBuilder(target=self.target)
+
+            package_cls.assert_called_once_with(
+                self.stock_raw,
+                self.aes_raw,
+                self.salt_raw,
+            )
+            self.assertIs(pb.pkg, package)
+            self.assertFalse(pb.eg_only)
+            self.assertEqual(pb.eg_input_source, "encrypted_package")
+
+            report = pb.build_and_verify(out_dir, "release")
+
+            package.replace_main.assert_called_once_with(
+                Path(report["eg_output"]).read_bytes(),
+                new_eg_name=None,
+            )
+            verify_pair.assert_called_once_with(
+                self.stock_raw,
+                patched_raw,
+                self.aes_raw,
+                self.salt_raw,
+                allowed_main_ranges=[],
+                expected_eg_name=None,
+            )
+
+            pkg_out = out_dir / "synthetic_stock_release.bin.DO_NOT_FLASH"
+            self.assertEqual(pkg_out.read_bytes(), patched_raw)
+
+            self.assertIs(report["eg_only"], False)
+            self.assertIs(report["dry_run"], False)
+            self.assertIs(report["package_verified"], True)
+            self.assertEqual(report["verification"], verification)
+            self.assertEqual(report["package_output"], str(pkg_out))
+            self.assertEqual(report["package_sha256"], self._sha(patched_raw))
+            self.assertEqual(
+                report["generated_files"],
+                [
+                    report["eg_output"],
+                    str(out_dir / "manifest.json"),
+                    str(pkg_out),
+                ],
+            )
+
+    def test_normal_loader_dry_run_skips_repack_and_keeps_distinct_mode(self) -> None:
+        self._write_unpacked()
+        self._write_encrypted_inputs()
+
+        with (
+            mock.patch("z52patch.builder.Z52Package") as package_cls,
+            mock.patch("z52patch.builder.verify_package_pair") as verify_pair,
+        ):
+            package = package_cls.return_value
+            package.eg_payload = self.payload
+
+            pb = PatchBuilder(target=self.target)
+            out_dir = self.root / "normal_dry_run"
+
+            report = pb.build_and_verify(
+                out_dir,
+                "loader",
+                dry_run=True,
+                eg_only=False,
+            )
+
+            self.assertIs(report["dry_run"], True)
+            self.assertIs(report["eg_only"], False)
+            self.assertEqual(report["input_source"], "encrypted_package")
+            self.assertIsNone(report["package_output"])
+            self.assertIsNone(report["package_sha256"])
+            self.assertIs(report["package_verified"], False)
+            self.assertIsNone(report["verification"])
+            self.assertTrue(Path(report["eg_output"]).is_file())
+
+            package.replace_main.assert_not_called()
+            verify_pair.assert_not_called()
+            self._assert_no_package_artifacts(out_dir)
+
+    def test_default_eg_only_loader_dirs_isolated_from_release_dirs(self) -> None:
+        import patch as patch_cli
+
+        self.assertNotEqual(patch_cli.DEFAULT_LOADER_EG_ONLY_DIR, patch_cli.DEFAULT_LOADER_DIR)
+        self.assertNotEqual(patch_cli.DEFAULT_LOADER_DEBUG_EG_ONLY_DIR, patch_cli.DEFAULT_LOADER_DEBUG_DIR)
+
+    def test_cli_release_loader_eg_only_is_deterministic(self) -> None:
+        if not STOCK_MAIN_BI.is_file():
+            self.skipTest("stock eg2270_0120i0.bi required")
+        if shutil.which("clang") is None:
+            self.skipTest("clang required")
+
+        stock_raw = STOCK_MAIN_BI.read_bytes()
+        expected_input_sha = self._sha(stock_raw)
+
+        builds = []
+
+        for run_number in (1, 2):
+            out_dir = self.root / f"loader_run_{run_number}"
+
+            proc = self._run_cli(
+                "--build-loader",
+                "--eg-only",
+                "--profile",
+                "release",
+                "--out-dir",
+                str(out_dir),
+            )
+
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Loader build {run_number} failed\n"
+                f"stdout:\n{proc.stdout}\n"
+                f"stderr:\n{proc.stderr}",
+            )
+            self.assertIn("--eg-only", proc.stdout)
+
+            eg_out = out_dir / "eg2270_loader.bi"
+            manifest_path = out_dir / "manifest.json"
+            loader_manifest_path = out_dir / "loader_manifest.json"
+
+            self.assertTrue(eg_out.is_file())
+            self.assertTrue(manifest_path.is_file())
+            self.assertTrue(loader_manifest_path.is_file())
+            self._assert_no_package_artifacts(out_dir)
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            loader_manifest = json.loads(
+                loader_manifest_path.read_text(encoding="utf-8")
+            )
+
+            self.assertIs(manifest["eg_only"], True)
+            self.assertIs(manifest["dry_run"], False)
+            self.assertIsNone(manifest["package_output"])
+            self.assertIsNone(manifest["package_sha256"])
+            self.assertIs(manifest["package_verified"], False)
+            self.assertIsNone(manifest["verification"])
+
+            self.assertEqual(manifest["input_source"], "unpacked_eg")
+            self.assertEqual(
+                Path(manifest["input_path"]).resolve(),
+                STOCK_MAIN_BI.resolve(),
+            )
+            self.assertEqual(manifest["input_sha256"], expected_input_sha)
+            self.assertEqual(
+                manifest["input_payload_sha256"],
+                Z52_C120_PROFILE.main_sha256,
+            )
+            self.assertEqual(manifest["eg_output"], str(eg_out))
+            self.assertEqual(
+                manifest["eg_sha256"],
+                self._sha(eg_out.read_bytes()),
+            )
+            self.assertEqual(
+                manifest["generated_files"],
+                [str(eg_out), str(manifest_path)],
+            )
+
+            self.assertEqual(manifest["slot_count"], 62)
+            self.assertEqual(manifest["physical_site_count"], 109)
+            self.assertEqual(manifest["core_service_site_count"], 9)
+
+            validated = verify_loader_manifest(
+                loader_manifest_path,
+                expected_profile="release",
+            )
+            self.assertEqual(validated.profile, "release")
+            self.assertEqual(validated.slot_count, 62)
+            self.assertTrue(validated.verified_loader_main)
+            self.assertEqual(validated.loader_main_sha256, manifest["eg_sha256"])
+
+            self.assertIn("loader_id", loader_manifest)
+            self.assertTrue(loader_manifest["loader_id"])
+
+            builds.append(
+                (
+                    eg_out.read_bytes(),
+                    loader_manifest["loader_id"],
+                )
+            )
+
+        self.assertEqual(
+            builds[0][0],
+            builds[1][0],
+            "Release EG-only Loader output must be byte-for-byte deterministic",
+        )
+        self.assertEqual(
+            builds[0][1],
+            builds[1][1],
+            "Release EG-only Loader ID must be deterministic",
+        )
 
 
 if __name__ == "__main__":
